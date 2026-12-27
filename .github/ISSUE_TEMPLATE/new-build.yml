@@ -1,0 +1,46 @@
+name: New Skydive build / compatibility report
+description: Report a different Skydive.exe hash or another environment where the fix did not work
+title: "[compat] "
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please do **not** attach OpenAI binaries, tokens, account data, or proxy subscription URLs.
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version and build
+      placeholder: Windows 10 22H2 19045.x x64
+    validations:
+      required: true
+  - type: input
+    id: codex
+    attributes:
+      label: Codex / Skydive package version
+      placeholder: OpenAI.Codex 26.x.x.x
+    validations:
+      required: true
+  - type: input
+    id: hash
+    attributes:
+      label: Skydive.exe SHA-256 and size
+    validations:
+      required: true
+  - type: dropdown
+    id: proxy
+    attributes:
+      label: Proxy mode used during the test
+      options:
+        - System proxy, TUN off
+        - TUN mode on
+        - Other / not sure
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened?
+      description: Include --status output if available. Do not include sensitive data.
+    validations:
+      required: true

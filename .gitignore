@@ -1,0 +1,9 @@
+/build/
+/build-*/
+/.vs/
+*.user
+*.suo
+*.pdb
+*.ilk
+*.obj
+*.log

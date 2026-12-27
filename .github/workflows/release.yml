@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        shell: pwsh
+        run: cmake -S . -B build -A x64
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build build --config Release --parallel
+
+      - name: Smoke-test executable
+        shell: pwsh
+        run: |
+          & .\build\Release\SkydiveWin10Fix.exe --version
+          & .\build\Release\SkydiveWin10Fix.exe --self-test
+          if ($LASTEXITCODE -ne 0) { throw "self-test failed" }
+
+      - name: Make checksums
+        shell: pwsh
+        run: |
+          $exe = ".\build\Release\SkydiveWin10Fix.exe"
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $name = "SkydiveWin10Fix-${{ github.ref_name }}-win-x64.exe"
+          Copy-Item $exe ".\build\Release\$name"
+          "$hash  $name" | Set-Content -NoNewline -Encoding ascii ".\build\Release\$name.sha256"
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $title = "SkydiveWin10Fix $tag"
+          $name = "SkydiveWin10Fix-$tag-win-x64.exe"
+          $assets = @(".\build\Release\$name", ".\build\Release\$name.sha256")
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release edit $tag --title $title --notes-file RELEASE_NOTES.md
+            if ($LASTEXITCODE -ne 0) { throw "Could not update release notes" }
+            gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Could not replace release assets" }
+          } else {
+            gh release create $tag @assets --title $title --notes-file RELEASE_NOTES.md
+            if ($LASTEXITCODE -ne 0) { throw "Could not create release" }
+          }
