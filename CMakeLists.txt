@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(SkydiveWin10Fix VERSION 0.1.0 LANGUAGES CXX)
+project(SkydiveWin10Fix VERSION 0.2.0 LANGUAGES CXX)
 
 if(NOT WIN32)
   message(FATAL_ERROR "SkydiveWin10Fix only targets Windows x64.")

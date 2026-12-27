@@ -31,12 +31,68 @@
 
 namespace {
 
-constexpr wchar_t kVersion[] = L"0.1.0";
+constexpr wchar_t kVersion[] = L"0.2.0";
 constexpr uintptr_t kHookRva = 0x851BCE;
 constexpr std::array<BYTE, 6> kExpectedBytes = {0x0F, 0x84, 0xDD, 0x02, 0x00, 0x00};
 constexpr std::array<BYTE, 6> kPatchedBytes = {0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
 constexpr DWORD kAccess = PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ |
                          PROCESS_QUERY_INFORMATION;
+constexpr DWORD kGuardAccess = kAccess | SYNCHRONIZE;
+
+// Set up by commandGuard only. The console control handler must stay tiny:
+// it just signals the guard and (for window-close/logoff events) waits briefly
+// for the main thread to finish restoring proxy/memory state.
+HANDLE g_guardStopEvent = nullptr;
+HANDLE g_guardCleanupDone = nullptr;
+
+BOOL WINAPI guardConsoleHandler(DWORD eventType) {
+    switch (eventType) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_LOGOFF_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            if (g_guardStopEvent) SetEvent(g_guardStopEvent);
+            if (eventType == CTRL_CLOSE_EVENT || eventType == CTRL_LOGOFF_EVENT ||
+                eventType == CTRL_SHUTDOWN_EVENT) {
+                if (g_guardCleanupDone) WaitForSingleObject(g_guardCleanupDone, 4500);
+            }
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+
+struct GuardConsoleScope {
+    HANDLE stopEvent = nullptr;
+    HANDLE cleanupDone = nullptr;
+    bool active = false;
+
+    GuardConsoleScope() {
+        stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        cleanupDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!stopEvent || !cleanupDone) return;
+        g_guardStopEvent = stopEvent;
+        g_guardCleanupDone = cleanupDone;
+        if (!SetConsoleCtrlHandler(guardConsoleHandler, TRUE)) return;
+        active = true;
+    }
+
+    ~GuardConsoleScope() { disarm(); }
+
+    void disarm() {
+        if (!active && !stopEvent && !cleanupDone) return;
+        if (cleanupDone) SetEvent(cleanupDone);
+        if (active) SetConsoleCtrlHandler(guardConsoleHandler, FALSE);
+        g_guardStopEvent = nullptr;
+        g_guardCleanupDone = nullptr;
+        if (stopEvent) CloseHandle(stopEvent);
+        if (cleanupDone) CloseHandle(cleanupDone);
+        stopEvent = nullptr;
+        cleanupDone = nullptr;
+        active = false;
+    }
+};
 
 struct KnownBuild {
     const wchar_t* label;
@@ -481,6 +537,125 @@ PatchOutcome patchAtAddress(HANDLE process, uintptr_t base, uintptr_t rva) {
     return out;
 }
 
+enum class RestoreStatus { RestoredNow, AlreadyOriginal, TargetExited, Error };
+
+struct RestoreOutcome {
+    RestoreStatus status = RestoreStatus::Error;
+    std::wstring message;
+};
+
+// Undo the in-memory patch while Skydive is still alive (Ctrl+C, console close,
+// logoff). This is the counterpart of patchAtAddress and shares its strict
+// byte validation: only our exact six NOPs are written back to the original Jcc.
+RestoreOutcome restoreAtAddress(HANDLE process, uintptr_t address) {
+    RestoreOutcome out;
+    if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) {
+        out.status = RestoreStatus::TargetExited;
+        out.message = L"target already exited; its memory is gone";
+        return out;
+    }
+    std::array<BYTE, 6> before{};
+    if (!readRemote(process, address, before.data(), before.size(), out.message)) {
+        if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) {
+            out.status = RestoreStatus::TargetExited;
+            out.message = L"target already exited; its memory is gone";
+        }
+        return out;
+    }
+    if (before == kExpectedBytes) {
+        out.status = RestoreStatus::AlreadyOriginal;
+        out.message = L"already original (no restore needed)";
+        return out;
+    }
+    if (before != kPatchedBytes) {
+        out.message = L"unexpected bytes at hook site during restore: " +
+                      hexBytes(before.data(), before.size()) +
+                      L" (expected patched NOPs); refusing to write";
+        return out;
+    }
+    DWORD oldProtect = 0;
+    if (!VirtualProtectEx(process, reinterpret_cast<LPVOID>(address), 6,
+                          PAGE_EXECUTE_READWRITE, &oldProtect)) {
+        out.message = L"VirtualProtectEx failed during restore: " +
+                      winErrorMessage(GetLastError());
+        return out;
+    }
+    SIZE_T written = 0;
+    const BOOL wrote = WriteProcessMemory(process, reinterpret_cast<LPVOID>(address),
+                                          kExpectedBytes.data(), 6, &written);
+    const DWORD writeError = wrote ? 0 : GetLastError();
+    DWORD ignored = 0;
+    const BOOL protectionRestored =
+        VirtualProtectEx(process, reinterpret_cast<LPVOID>(address), 6, oldProtect,
+                         &ignored);
+    const DWORD protectError = protectionRestored ? 0 : GetLastError();
+    if (!wrote || written != 6) {
+        if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) {
+            out.status = RestoreStatus::TargetExited;
+            out.message = L"target exited while restoring; its memory is gone";
+        } else {
+            out.message = L"WriteProcessMemory failed during restore: " +
+                          winErrorMessage(writeError);
+        }
+        return out;
+    }
+    FlushInstructionCache(process, reinterpret_cast<LPCVOID>(address), 6);
+    std::array<BYTE, 6> after{};
+    std::wstring readError;
+    if (!readRemote(process, address, after.data(), after.size(), readError) ||
+        after != kExpectedBytes) {
+        out.message = L"restore written but read-back verification failed: " + readError;
+        return out;
+    }
+    out.status = RestoreStatus::RestoredNow;
+    out.message = L"restored original bytes OK";
+    if (!protectionRestored) {
+        out.message += L"; warning: could not restore page protection: " +
+                       winErrorMessage(protectError);
+    }
+    return out;
+}
+
+// Tracks only a WinHTTP proxy import performed by this process. Destruction
+// resets it to Direct, which is also the only WinHTTP state from which the
+// guard mode imports a proxy. A pre-existing named proxy is never touched.
+struct ScopedImportedProxy {
+    bool armed = false;
+
+    bool restore(std::wstring& error) {
+        if (!armed) return true;
+        int code = runNetsh(L"winhttp reset proxy", error);
+        if (code != 0) {
+            std::wstring detail;
+            detail = L"netsh winhttp reset proxy failed with exit code " +
+                     std::to_wstring(code);
+            if (!error.empty()) detail += L" (" + error + L")";
+            error = detail;
+            return false;
+        }
+        WinHttpProxy now;
+        DWORD readError = 0;
+        if (!readWinHttpProxy(now, readError)) {
+            error = L"reset ran, but WinHTTP could not be read back: " +
+                    winErrorMessage(readError);
+            return false;
+        }
+        if (now.access != WINHTTP_ACCESS_TYPE_NO_PROXY) {
+            error = L"reset ran, but WinHTTP does not report Direct";
+            return false;
+        }
+        armed = false;
+        return true;
+    }
+
+    ~ScopedImportedProxy() {
+        if (armed) {
+            std::wstring ignored;
+            restore(ignored);
+        }
+    }
+};
+
 int commandStatus() {
     WinHttpProxy wh;
     DWORD err = 0;
@@ -730,6 +905,240 @@ int commandFix(bool assumeYes, bool skipProxy, int waitSeconds, bool pauseAtEnd)
     return bad == 0 && good > 0 ? 0 : 1;
 }
 
+int commandGuard(bool assumeYes, bool skipProxy, int waitSeconds) {
+    GuardConsoleScope console;
+    ScopedImportedProxy importedProxy;
+    std::wcout << L"SkydiveWin10Fix " << kVersion
+               << L" - guard mode (restore on exit / Ctrl+C)\n";
+    if (!console.active) {
+        std::wcout << L"Could not install the console cleanup handler: "
+                   << winErrorMessage(GetLastError()) << L"\nNothing was changed.\n";
+        return 1;
+    }
+
+    if (!skipProxy) {
+        std::wcout << L"\n[Proxy] Checking the WinHTTP default proxy...\n";
+        WinHttpProxy wh;
+        DWORD err = 0;
+        if (!readWinHttpProxy(wh, err)) {
+            std::wcout << L"  Could not read WinHTTP configuration: " << winErrorMessage(err)
+                       << L"\n";
+        } else if (wh.access == WINHTTP_ACCESS_TYPE_NAMED_PROXY && !wh.proxy.empty()) {
+            std::wcout << L"  WinHTTP already uses: " << wh.proxy
+                       << L" - leaving it alone (pre-existing, not ours to reset).\n";
+        } else if (wh.access == WINHTTP_ACCESS_TYPE_NO_PROXY) {
+            std::wcout << L"  WinHTTP is direct (no proxy).\n";
+            UserProxy ie;
+            if (readUserProxy(ie, err)) {
+                if (ie.configured) {
+                    std::wcout << L"  Your current-user WinINet proxy is: " << ie.proxy << L"\n"
+                               << L"  WinHTTP does not automatically inherit that setting.\n";
+                    if (askYesNo(L"Import the current-user proxy into WinHTTP for this guard session?",
+                                 assumeYes)) {
+                        std::wstring netshError;
+                        const int code = runNetsh(L"winhttp import proxy source=ie", netshError);
+                        WinHttpProxy after;
+                        DWORD readError = 0;
+                        if (code == 0 && readWinHttpProxy(after, readError) &&
+                            after.access == WINHTTP_ACCESS_TYPE_NAMED_PROXY && !after.proxy.empty()) {
+                            importedProxy.armed = true;
+                            std::wcout << L"  Imported. WinHTTP now uses: " << after.proxy << L"\n"
+                                       << L"  Guard owns this import: it will run "
+                                          L"\"netsh winhttp reset proxy\" on exit.\n";
+                        } else {
+                            std::wcout << L"  Import did not succeed (netsh exit " << code << L"). "
+                                       << netshError << L"\n";
+                        }
+                    } else {
+                        std::wcout << L"  Skipped proxy import (guard will not change WinHTTP).\n";
+                    }
+                } else {
+                    std::wcout << L"  No static current-user HTTP proxy was found; nothing to import.\n";
+                }
+            } else {
+                std::wcout << L"  Could not read WinINet proxy: " << winErrorMessage(err) << L"\n";
+            }
+        } else {
+            std::wcout << L"  WinHTTP is " << describeWinHttp(wh)
+                       << L"; guard only imports over a Direct configuration and will leave this alone.\n";
+        }
+    } else {
+        std::wcout << L"\n[Proxy] Skipped (--skip-proxy). Guard will not touch WinHTTP proxy settings.\n";
+    }
+
+    std::wcout << L"\n[Target] Looking for an already-running official Skydive process...\n";
+    std::vector<Target> targets = findOfficialSkydiveProcesses();
+    if (targets.empty() && waitSeconds > 0) {
+        std::wcout << L"  Not running. Open Skydive from ChatGPT and leave it on \"Couldn't connect "
+                      L"to Skydive\".\n"
+                   << L"  Waiting up to " << waitSeconds << L" seconds...\n";
+        const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(waitSeconds) * 1000;
+        while (targets.empty() && GetTickCount64() < deadline) {
+            if (WaitForSingleObject(console.stopEvent, 0) == WAIT_OBJECT_0) break;
+            Sleep(250);
+            targets = findOfficialSkydiveProcesses();
+        }
+    }
+    if (targets.empty()) {
+        if (WaitForSingleObject(console.stopEvent, 0) == WAIT_OBJECT_0) {
+            std::wcout << L"Stop requested before Skydive appeared. Nothing was patched.\n";
+            return 0;
+        }
+        std::wcout << L"No running official OpenAI Codex/Skydive process was found. "
+                      L"Nothing was patched.\n";
+        return 2;
+    }
+
+    struct GuardedTarget {
+        HANDLE process = nullptr;
+        DWORD pid = 0;
+        uintptr_t address = 0;
+        bool ownsPatch = false;
+        bool alive = true;
+    };
+    std::vector<GuardedTarget> guarded;
+    int good = 0, bad = 0;
+    for (const Target& t : targets) {
+        std::wcout << L"\n[Target] PID " << t.pid << L"\n  " << t.tempPath << L"\n";
+        std::array<BYTE, 32> digest{};
+        ULONGLONG size = 0;
+        DWORD err = 0;
+        if (!sha256File(t.tempPath, digest, size, err)) {
+            std::wcout << L"  Cannot hash installed executable: " << winErrorMessage(err)
+                       << L". Refusing to patch.\n";
+            ++bad;
+            continue;
+        }
+        const std::wstring hash = hexBytes(digest.data(), digest.size());
+        const KnownBuild* build = matchKnownBuild(hash, size);
+        if (!build) {
+            std::wcout << L"  Unsupported Skydive build. No bytes were changed.\n"
+                       << L"  size:   " << size << L"\n  sha256: " << hash << L"\n";
+            ++bad;
+            continue;
+        }
+        std::wcout << L"  Verified build: " << build->label << L"\n";
+        HANDLE process = OpenProcess(kGuardAccess, FALSE, t.pid);
+        if (!process) {
+            std::wcout << L"  OpenProcess failed: " << winErrorMessage(GetLastError())
+                       << L". Run this tool as Administrator.\n";
+            ++bad;
+            continue;
+        }
+        DWORD moduleError = 0;
+        const uintptr_t base = mainModuleBase(process, moduleError);
+        if (!base) {
+            std::wcout << L"  Could not find Skydive.exe main module: " << winErrorMessage(moduleError)
+                       << L"\n";
+            CloseHandle(process);
+            ++bad;
+            continue;
+        }
+        const PatchOutcome outcome = patchAtAddress(process, base, build->rva);
+        std::wcout << L"  image base: " << hexValue(outcome.base) << L"\n"
+                   << L"  hook site:  " << hexValue(outcome.address) << L"\n"
+                   << L"  result:     " << outcome.message << L"\n";
+        if (outcome.status == PatchStatus::Error) {
+            ++bad;
+            CloseHandle(process);
+            continue;
+        }
+        ++good;
+        GuardedTarget g;
+        g.process = process;
+        g.pid = t.pid;
+        g.address = outcome.address;
+        g.ownsPatch = outcome.status == PatchStatus::PatchedNow;
+        guarded.push_back(g);
+        if (!g.ownsPatch) {
+            std::wcout << L"  This process was already patched by another run. Guard will wait for "
+                          L"Skydive and restore an imported proxy, but will NOT undo that previous "
+                          L"patch on Ctrl+C.\n";
+        }
+    }
+    if (guarded.empty()) {
+        std::wcout << L"\nNo process was patched; guard not started.\n";
+        return 1;
+    }
+
+    std::wcout << L"\n[Guard] Active on " << guarded.size()
+               << L" Skydive process(es). Keep this console open while you use Skydive.\n"
+               << L"  Close Skydive normally -> its address space is gone; guard restores its "
+                  L"WinHTTP import (if any).\n"
+               << L"  Ctrl+C / close this console / logoff -> write back the original 6 bytes while "
+                  L"Skydive is still running, then restore our proxy import.\n";
+    bool stoppedByConsole = false;
+    for (;;) {
+        if (WaitForSingleObject(console.stopEvent, 0) == WAIT_OBJECT_0) {
+            stoppedByConsole = true;
+            break;
+        }
+        bool anyAlive = false;
+        for (GuardedTarget& g : guarded) {
+            if (!g.alive) continue;
+            if (WaitForSingleObject(g.process, 0) == WAIT_OBJECT_0) {
+                g.alive = false;
+                std::wcout << L"\n[Guard] Skydive PID " << g.pid << L" exited.\n";
+            } else {
+                anyAlive = true;
+            }
+        }
+        if (!anyAlive) break;
+        WaitForSingleObject(console.stopEvent, 250);
+    }
+
+    int cleanupFailures = 0;
+    if (stoppedByConsole) {
+        std::wcout << L"\n[Guard] Stop requested while guard owns its patch. Restoring original "
+                      L"bytes in running Skydive...\n";
+        for (GuardedTarget& g : guarded) {
+            if (g.alive && g.ownsPatch) {
+                RestoreOutcome r = restoreAtAddress(g.process, g.address);
+                std::wcout << L"  PID " << g.pid << L": " << r.message << L"\n";
+                if (r.status == RestoreStatus::Error) ++cleanupFailures;
+                if (r.status == RestoreStatus::RestoredNow ||
+                    r.status == RestoreStatus::AlreadyOriginal)
+                    g.alive = false;
+            } else if (g.alive) {
+                std::wcout << L"  PID " << g.pid
+                           << L": pre-existing patch was not owned by this guard; left untouched.\n";
+            }
+        }
+    } else {
+        std::wcout << L"\n[Guard] All patched Skydive process(es) exited; the temporary patch "
+                      L"disappeared with their address space.\n";
+    }
+    for (GuardedTarget& g : guarded) {
+        if (g.process) CloseHandle(g.process);
+        g.process = nullptr;
+    }
+
+    if (importedProxy.armed) {
+        std::wstring proxyError;
+        if (importedProxy.restore(proxyError)) {
+            std::wcout << L"[Guard] Removed the WinHTTP proxy import; WinHTTP is Direct again. "
+                          L"Other proxy settings were not changed.\n";
+        } else {
+            std::wcout << L"[Guard] WARNING: could not restore WinHTTP: " << proxyError << L"\n"
+                       << L"  Run as Administrator: netsh winhttp reset proxy\n";
+            ++cleanupFailures;
+        }
+    } else {
+        std::wcout << L"[Guard] WinHTTP proxy was not changed by this guard session; nothing to "
+                      L"restore there.\n";
+    }
+
+    if (bad > 0) {
+        std::wcout << L"[Guard] " << bad << L" target process(es) were refused or failed; see above.\n";
+    }
+    if (cleanupFailures > 0) {
+        std::wcout << L"Guard ended with cleanup errors (" << cleanupFailures << L").\n";
+        return 1;
+    }
+    std::wcout << L"Guard ended cleanly. No OpenAI files were written.\n";
+    return bad == 0 ? 0 : 1;
+}
+
 // Exercises the same byte validation / protection / write path against a buffer
 // owned by this process, without touching any running OpenAI process.
 int commandSelfTest() {
@@ -751,11 +1160,36 @@ int commandSelfTest() {
     memory[0] = 0xAA;
     const PatchOutcome invalid = patchAtAddress(GetCurrentProcess(), base, 0);
     const bool invalidOk = invalid.status == PatchStatus::Error && memory[0] == 0xAA;
+
+    // Exercise the RAII/guard counterpart too: original -> patched -> restored.
+    // No OpenAI process or real proxy is involved in this self-test.
+    std::copy(kExpectedBytes.begin(), kExpectedBytes.end(), memory);
+    const RestoreOutcome originalRestore = restoreAtAddress(GetCurrentProcess(), base);
+    const bool originalOk = originalRestore.status == RestoreStatus::AlreadyOriginal;
+    const PatchOutcome repatch = patchAtAddress(GetCurrentProcess(), base, 0);
+    const bool repatchOk = repatch.status == PatchStatus::PatchedNow &&
+                           std::equal(kPatchedBytes.begin(), kPatchedBytes.end(), memory);
+    const RestoreOutcome restored = restoreAtAddress(GetCurrentProcess(), base);
+    const bool restoredOk =
+        restored.status == RestoreStatus::RestoredNow &&
+        std::equal(kExpectedBytes.begin(), kExpectedBytes.end(), memory);
+    const RestoreOutcome restoreAgain = restoreAtAddress(GetCurrentProcess(), base);
+    const bool restoreAgainOk = restoreAgain.status == RestoreStatus::AlreadyOriginal;
+    memory[0] = 0xAA;
+    const RestoreOutcome invalidRestore = restoreAtAddress(GetCurrentProcess(), base);
+    const bool invalidRestoreOk =
+        invalidRestore.status == RestoreStatus::Error && memory[0] == 0xAA;
     VirtualFree(memory, 0, MEM_RELEASE);
     std::wcout << L"Self-test first patch: " << first.message << L"\n"
                << L"Self-test second patch: " << second.message << L"\n"
-               << L"Self-test invalid bytes refused: " << invalid.message << L"\n";
-    if (!firstOk || !secondOk || !invalidOk) {
+               << L"Self-test invalid bytes refused: " << invalid.message << L"\n"
+               << L"Self-test restore original no-op: " << originalRestore.message << L"\n"
+               << L"Self-test re-patch: " << repatch.message << L"\n"
+               << L"Self-test restore patched bytes: " << restored.message << L"\n"
+               << L"Self-test second restore: " << restoreAgain.message << L"\n"
+               << L"Self-test invalid restore refused: " << invalidRestore.message << L"\n";
+    if (!firstOk || !secondOk || !invalidOk || !originalOk || !repatchOk ||
+        !restoredOk || !restoreAgainOk || !invalidRestoreOk) {
         std::wcout << L"SELF-TEST FAILED\n";
         return 1;
     }
@@ -768,17 +1202,29 @@ void printUsage() {
         << L"SkydiveWin10Fix " << kVersion << L"\n"
         << L"Unofficial compatibility workaround for Skydive on Windows 10. Not affiliated with OpenAI.\n\n"
         << L"USAGE:\n"
-        << L"  SkydiveWin10Fix.exe [fix options]\n"
+        << L"  SkydiveWin10Fix.exe [guard options]     (default: guarded session)\n"
+        << L"  SkydiveWin10Fix.exe --once [fix options] (old one-shot mode)\n"
         << L"  SkydiveWin10Fix.exe --status\n"
         << L"  SkydiveWin10Fix.exe --restore-proxy [--yes]\n"
         << L"  SkydiveWin10Fix.exe --self-test\n"
         << L"  SkydiveWin10Fix.exe --version | --help\n\n"
-        << L"FIX (default):\n"
+        << L"GUARD (default, or --guard):\n"
         << L"  Open Skydive from ChatGPT first and leave it on \"Couldn't connect to Skydive\".\n"
         << L"  The tool verifies the installed executable's SHA-256, disables one failing\n"
         << L"  conditional jump in that process's memory, and offers to import the\n"
-        << L"  current-user proxy into the machine-wide WinHTTP default configuration.\n\n"
+        << L"  current-user proxy into the machine-wide WinHTTP default configuration.\n"
+        << L"  It then stays in the foreground while Skydive runs. When Skydive exits,\n"
+        << L"  the process memory is already gone and an import made by this guard is\n"
+        << L"  reset. On Ctrl+C, closing this console, or logoff, the original six\n"
+        << L"  bytes are written back while Skydive is still running and then the\n"
+        << L"  proxy import is reset. Ctrl+C only restores memory this guard patched.\n\n"
+        << L"ONE-SHOT FIX (--once):\n"
+        << L"  Patch an already-running Skydive and exit immediately. The memory patch\n"
+        << L"  remains until Skydive exits, but the guard is not there to restore a\n"
+        << L"  WinHTTP import made by this run. Use --restore-proxy afterwards if needed.\n\n"
         << L"OPTIONS:\n"
+        << L"  --guard         Guarded session until Skydive exits (the default).\n"
+        << L"  --once          Old one-shot behaviour: patch, print instructions, exit.\n"
         << L"  --yes           Answer yes to proxy prompts (non-interactive / CI).\n"
         << L"  --skip-proxy    Patch memory only; do not inspect or change WinHTTP proxy.\n"
         << L"  --no-wait       Do not wait for Skydive to be opened; fail if it is not running.\n"
@@ -786,10 +1232,11 @@ void printUsage() {
         << L"  --status        Read-only diagnostics: proxy state, running process, build hash,\n"
         << L"                  hook-site bytes. No changes.\n"
         << L"  --restore-proxy Reset the machine-wide WinHTTP default proxy to Direct access.\n"
-        << L"  --self-test     Test the patch routine on a private buffer in this process.\n"
+        << L"  --self-test     Test patch + restore routines on a private buffer in this process.\n"
         << L"  --no-pause      Never pause before exiting (pause is only for bare double-click).\n\n"
         << L"NOTES:\n"
-        << L"  * Requires Windows 10/11 x64 and Administrator elevation for --fix/--status.\n"
+        << L"  * Requires Windows 10/11 x64 and Administrator elevation for --guard/--once.\n"
+        << L"  * Guard remembers only a WinHTTP import it made itself; --once has no guard.\n"
         << L"  * The process-memory patch is temporary and disappears when Skydive exits.\n"
         << L"  * No files in WindowsApps are modified. No OpenAI files are bundled or redistributed.\n"
         << L"  * Verified only with Codex 26.1218.6710.0 x64, Windows 10 22H2, Clash Verge\n"
@@ -805,6 +1252,7 @@ int wmain(int argc, wchar_t** argv) {
 
     bool status = false, restore = false, assumeYes = false, skipProxy = false;
     bool selfTest = false, noWait = false, noPause = false;
+    bool guardMode = true;
     int waitSeconds = 45;
     for (int i = 1; i < argc; ++i) {
         const std::wstring arg = argv[i];
@@ -820,6 +1268,10 @@ int wmain(int argc, wchar_t** argv) {
             restore = true;
         } else if (arg == L"--self-test") {
             selfTest = true;
+        } else if (arg == L"--guard") {
+            guardMode = true;
+        } else if (arg == L"--once") {
+            guardMode = false;
         } else if (arg == L"--yes" || arg == L"-y") {
             assumeYes = true;
         } else if (arg == L"--skip-proxy") {
@@ -847,7 +1299,6 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (noWait) waitSeconds = 0;
     if (selfTest) return commandSelfTest();
-    if (argc == 1 && !noPause) noPause = false;
     // The real operations need elevated access to an already-elevated Skydive.
     if (!isElevated()) {
         if (status) {
@@ -860,5 +1311,20 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (status) return commandStatus();
     if (restore) return commandRestoreProxy(assumeYes);
-    return commandFix(assumeYes, skipProxy, waitSeconds, argc == 1 && !noPause);
+    const bool pauseAtEnd = argc == 1 && !noPause;
+    if (guardMode) {
+        const int code = commandGuard(assumeYes, skipProxy, waitSeconds);
+        if (pauseAtEnd) {
+            DWORD consolePids[4]{};
+            const DWORD n = GetConsoleProcessList(consolePids, 4);
+            if (n <= 1) {
+                std::wcout << L"\nPress Enter to close...";
+                std::wcout.flush();
+                std::wstring ignored;
+                std::getline(std::wcin, ignored);
+            }
+        }
+        return code;
+    }
+    return commandFix(assumeYes, skipProxy, waitSeconds, pauseAtEnd);
 }
